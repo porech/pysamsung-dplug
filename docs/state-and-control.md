@@ -97,7 +97,9 @@ have.
 | `AC_SG_WIFI`, `AC_SG_INTERNET` | `Connected` / connectivity status. |
 | `AC_ADD2_OPTIONCODE` | Capability bitmask — see [Capabilities](capabilities.md). |
 | `AC_ADD2_USEDTIME` | Cumulative operating time in **tenths of an hour** (÷10 → hours); `<0` when the counter is off/unavailable. Matches `UsageTime` from [`GetPowerUsage`](commands.md). |
-| `AC_ADD2_USEDWATT`, `AC_ADD2_USEDPOWER` | Instantaneous-power fields (scaled ×10). The app parses `USEDWATT` but never displays it; on non-metering units it reads a sentinel (e.g. `65024`) / `0`. Cumulative **energy** comes from [`GetPowerUsage`](commands.md), not from these. |
+| `AC_ADD2_USEDWATT`, `AC_ADD2_USEDPOWER` | `USEDWATT` is an instantaneous-power field the app parses but never displays; on non-metering units it reads a sentinel (e.g. `65024`). **`USEDPOWER` is cumulative energy in tenths of a kWh** (÷10 → kWh) and equals the [`GetPowerUsage`](commands.md) cumulative total; `0` on non-metering units. |
+| `AC_ADD2_FILTER_USE_TIME` | Operating time since the last filter clean, in **tenths of an hour** (÷10 → hours), same convention as `AC_ADD2_USEDTIME`. A large sentinel (e.g. `10000`) means the counter isn't tracked. |
+| `AC_ADD2_FILTERTIME` | Filter-cleaning interval in **whole hours** (`180`/`300`/`500`/`700`). Remaining filter life = `1 − (FILTER_USE_TIME/10) / FILTERTIME`. |
 | `AC_ADD2_VERSION`, `AC_ADD2_PANEL_VERSION`, … | Firmware / panel versions (also via `GetSWInfo`). |
 | `AC_ADD_WIFIMODE`, `AC_ADD_APMODE_END`, `AC_ADD_STARTWPS`, `AC_ADD_WPS_END` | WiFi/provisioning state — see [Provisioning](provisioning.md). |
 
