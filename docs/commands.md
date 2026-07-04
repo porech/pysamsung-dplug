@@ -34,6 +34,19 @@ Library: `async_get_sw_info()` → `{"sw":…, "panel":…, "outdoor":…}`.
   (the request-style element with `from`/`to` and no `Date` is echoed — skip it).
 - **Both `PowerUsage` and `UsageTime` are scaled ×10** — divide by 10 to get
   kWh and operating hours respectively (the app does this).
+- **Each bucket is a running cumulative total, not the consumption within that
+  bucket.** The value climbs across buckets while the unit runs and stays flat
+  while it is idle, so the **latest bucket by timestamp is the current meter
+  reading** (take the latest, not the maximum — that stays correct across a
+  `ResetPowerLogging`). `UsageTime`÷10 matches the DeviceState operating-hours
+  counter `AC_ADD2_USEDTIME`÷10.
+- **A negative value (`-0.1`) is a "no data / logging off" sentinel** — buckets
+  before logging was enabled, or on units that don't meter energy, report it.
+  Skip any bucket with a negative `PowerUsage`/`UsageTime`.
+- Energy metering (a non-zero `PowerUsage`) requires the `usage`
+  ([`POWER_CONSUMPTION_TYPE`, bit 16384](capabilities.md)) capability; units
+  without it still report cumulative operating hours in `UsageTime` but leave
+  `PowerUsage` at 0.
 
 Library: `async_get_power_usage(date_from, date_to, unit="Hour", tz=…)` →
 `list[PowerUsageEntry]` (bucket time in local `tz`, `power_kwh`, `hours`).
