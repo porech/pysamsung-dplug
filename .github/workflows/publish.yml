@@ -42,6 +42,22 @@ jobs:
           if [ "$PKG" != "$TAG" ]; then
             echo "Tag $TAG does not match pyproject version $PKG"; exit 1
           fi
+      - name: Validate release notes exist
+        # Fail before publishing (PyPI can't be un-published) if the CHANGELOG has
+        # no section for this version.
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VER" '
+            $0 ~ "^## " ver "( |$)" {f=1; next}
+            f && /^## / {exit}
+            f {print}
+          ' CHANGELOG.md | sed '/./,$!d' > RELEASE_BODY.md
+          if [ ! -s RELEASE_BODY.md ]; then
+            echo "::error::No release notes for $VER in CHANGELOG.md."
+            echo "Add a '## $VER — <date>' section before tagging."
+            exit 1
+          fi
+          echo "----- release body -----"; cat RELEASE_BODY.md
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -60,3 +76,24 @@ jobs:
           path: dist/
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  release:
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write   # needed to create the GitHub release
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build release notes from CHANGELOG
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VER" '
+            $0 ~ "^## " ver "( |$)" {f=1; next}
+            f && /^## / {exit}
+            f {print}
+          ' CHANGELOG.md | sed '/./,$!d' > RELEASE_BODY.md
+      - name: Create GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          body_path: RELEASE_BODY.md
+          generate_release_notes: true
