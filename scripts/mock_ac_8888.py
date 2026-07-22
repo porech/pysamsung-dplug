@@ -38,7 +38,8 @@ warnings.filterwarnings("ignore", category=DeprecationWarning)
 PORT = 8888
 CALLBACK_PORT = 8889
 TOKEN = "MOCK-TOKEN-0001"
-CALLBACK_DELAY = 1.0  # seconds; simulate the unit powering on before it calls back
+CALLBACK_DELAY = 8.0  # seconds; simulate the delay while the unit is powered on
+                      # before it calls back (real AC only calls back once ON)
 
 # A stand-in state payload. Shape is a guess (the real /devices needs a valid
 # token, which is what we're trying to obtain); it only needs to be valid JSON so
@@ -100,6 +101,7 @@ def server_ctx(cert_path: Path) -> ssl.SSLContext:
 
 
 def send_callback(peer_ip: str, cert_path: Path, delay: float) -> None:
+    print(f"  [mock-ac] simulating power-on: will call back in {delay:.0f}s ...")
     time.sleep(delay)
     body = json.dumps({"DeviceToken": TOKEN}).encode()
     req = (
