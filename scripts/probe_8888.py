@@ -7,26 +7,30 @@ raw wire behaviour we still need to confirm before writing the client:
   A. TLS handshake  — which protocol/cipher the unit negotiates on :8888.
   B. Token pairing  — the /devicetoken/request call + the device's reverse
                       callback to us on :8889 (the physical power-on proof).
-  C. State read     — GET the device state and dump it raw, so we can see
-                      whether the body is JSON or XML and which fields it
-                      carries.
+  C. State read     — GET the device state and dump it raw.
 
 Nothing here changes the unit's settings; it only reads state and performs the
-one-time token handshake. Everything captured is written to ./capture_8888/ —
-zip that folder and send it back.
+one-time token handshake. Everything captured (including the full console log)
+is written to ./capture_8888/ — zip that folder and send it back.
 
 Standard library only (Python 3.9+). No third-party packages.
 
 Usage:
     python3 probe_8888.py <AC_IP> [--cert PATH] [--token TOKEN]
-                          [--listen-ip IP] [--plain-callback] [--timeout SEC]
+                          [--listen-ip IP] [--callback {auto,tls,plain}]
+                          [--timeout SEC]
 
   <AC_IP>          the air conditioner's IP on your LAN (e.g. 192.168.1.50)
   --cert PATH      path to ac14k_m.pem (default: the copy bundled in this repo)
   --token TOKEN    skip pairing (phase B) and reuse a DeviceToken you already have
   --listen-ip IP   the IP the AC should call back to (default: auto-detected)
-  --plain-callback listen for the token callback over plain HTTP (default: TLS)
-  --timeout SEC    seconds to wait for the callback after power-on (default: 90)
+  --callback MODE  how to read the :8889 callback: auto (default; sniffs TLS vs
+                   plain from the first byte), or force tls / plain
+  --timeout SEC    seconds to wait for the callback after power-on (default: 120)
+
+If phase B gets a 200 OK but no callback: it is almost always a host firewall
+blocking inbound TCP :8889. Allow it (macOS: System Settings ▸ Network ▸
+Firewall, or turn it off briefly; Linux: `sudo ufw allow 8889`) and retry.
 """
 from __future__ import annotations
 
@@ -46,14 +50,32 @@ CAPTURE_DIR = Path("capture_8888")
 
 
 # --------------------------------------------------------------------------- #
-# helpers
+# console logging (also teed to capture_8888/console.log)
 # --------------------------------------------------------------------------- #
+class _Tee:
+    def __init__(self, path: Path) -> None:
+        self.term = sys.__stdout__
+        path.parent.mkdir(exist_ok=True)
+        self.fh = open(path, "w", buffering=1)
+
+    def write(self, s: str) -> int:
+        self.term.write(s)
+        self.fh.write(s)
+        return len(s)
+
+    def flush(self) -> None:
+        self.term.flush()
+        self.fh.flush()
+
+
 def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+# --------------------------------------------------------------------------- #
+# helpers
+# --------------------------------------------------------------------------- #
 def default_cert() -> Path:
-    """The ac14k_m.pem bundled next to the library sources."""
     here = Path(__file__).resolve().parent
     for cand in (
         here.parent / "src" / "samsung_dplug" / "ac14k_m.pem",
@@ -61,12 +83,10 @@ def default_cert() -> Path:
     ):
         if cand.exists():
             return cand
-    return here / "ac14k_m.pem"  # reported as missing later if absent
+    return here / "ac14k_m.pem"
 
 
 def build_client_ctx(cert_path: Path) -> ssl.SSLContext:
-    """Permissive client context: legacy TLS, weak ciphers, mutual-TLS cert,
-    no server verification — the widest net so we learn what the unit accepts."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -83,7 +103,6 @@ def build_client_ctx(cert_path: Path) -> ssl.SSLContext:
 
 
 def build_server_ctx(cert_path: Path) -> ssl.SSLContext:
-    """Server context for the :8889 callback listener — present the same cert."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     try:
         ctx.minimum_version = ssl.TLSVersion.TLSv1
@@ -129,20 +148,19 @@ def sniff_format(body: bytes) -> str:
 # --------------------------------------------------------------------------- #
 def phase_a(ac_ip: str, ctx: ssl.SSLContext) -> None:
     log("\n=== Phase A — TLS handshake on :%d ===" % PORT)
-    raw = socket.create_connection((ac_ip, PORT), timeout=10)
+    try:
+        raw = socket.create_connection((ac_ip, PORT), timeout=10)
+    except OSError as e:
+        log(f"    cannot reach {ac_ip}:{PORT} — {e}")
+        return
     try:
         tls = ctx.wrap_socket(raw, server_hostname=None)
     except ssl.SSLError as e:
         log(f"    TLS handshake FAILED: {e}")
-        log("    (note the exact error — it tells us the required cipher/proto)")
         raw.close()
         return
-    info = {
-        "tls_version": tls.version(),
-        "cipher": tls.cipher(),
-    }
+    info = {"tls_version": tls.version(), "cipher": tls.cipher()}
     log(f"    negotiated: {info['tls_version']}  cipher={info['cipher']}")
-    # Some firmwares emit a greeting; grab anything sent unprompted.
     tls.settimeout(2.0)
     try:
         greeting = tls.recv(512)
@@ -156,7 +174,7 @@ def phase_a(ac_ip: str, ctx: ssl.SSLContext) -> None:
 
 
 # --------------------------------------------------------------------------- #
-# HTTP request helper
+# HTTP GET helper
 # --------------------------------------------------------------------------- #
 def http_get(ac_ip: str, ctx: ssl.SSLContext, path: str, token: str | None) -> None:
     log(f"\n  GET {path}")
@@ -181,38 +199,48 @@ def http_get(ac_ip: str, ctx: ssl.SSLContext, path: str, token: str | None) -> N
 
 
 # --------------------------------------------------------------------------- #
-# phase B — token pairing with reverse callback
+# phase B — token pairing with reverse callback (:8889)
 # --------------------------------------------------------------------------- #
 class TokenListener(threading.Thread):
-    def __init__(self, ctx: ssl.SSLContext | None, timeout: float) -> None:
+    """Accepts inbound connections on :8889 and pulls the DeviceToken out of the
+    device's callback. Auto-detects TLS vs plain HTTP from the first byte, unless
+    `mode` forces one. Records every connection attempt for diagnostics."""
+
+    def __init__(self, cert_path: Path, mode: str, deadline: float) -> None:
         super().__init__(daemon=True)
-        self.ctx = ctx
-        self.timeout = timeout
+        self.cert_path = cert_path
+        self.mode = mode
+        self.deadline = deadline
         self.token: str | None = None
+        self.events: list[str] = []
         self.raw_request: bytes = b""
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("0.0.0.0", CALLBACK_PORT))
-        self._sock.listen(1)
-        self._sock.settimeout(self.timeout)
+        self._sock.listen(5)
 
-    def run(self) -> None:
+    def _handle(self, conn: socket.socket, addr) -> None:
+        self.events.append(f"connection from {addr[0]}:{addr[1]}")
+        log(f"    ← callback connection from {addr[0]}")
+        # sniff first byte: 0x16 = TLS handshake record; else assume plain HTTP
+        conn.settimeout(5.0)
+        first = conn.recv(1, socket.MSG_PEEK)
+        use_tls = self.mode == "tls" or (self.mode == "auto" and first == b"\x16")
+        self.events.append(f"first_byte={first!r} → {'TLS' if use_tls else 'plain'}")
+        if use_tls:
+            try:
+                conn = build_server_ctx(self.cert_path).wrap_socket(conn, server_side=True)
+            except ssl.SSLError as e:
+                self.events.append(f"TLS wrap failed: {e}")
+                log(f"    TLS handshake with device failed: {e}")
+                return
+        buf = b""
         try:
-            conn, addr = self._sock.accept()
-        except socket.timeout:
-            return
-        log(f"    callback connection from {addr[0]}")
-        try:
-            if self.ctx is not None:
-                conn = self.ctx.wrap_socket(conn, server_side=True)
-            conn.settimeout(5.0)
-            buf = b""
             while b"\r\n\r\n" not in buf and len(buf) < 65536:
                 chunk = conn.recv(4096)
                 if not chunk:
                     break
                 buf += chunk
-            # read body if a Content-Length was announced
             if b"\r\n\r\n" in buf:
                 head, _, rest = buf.partition(b"\r\n\r\n")
                 clen = 0
@@ -225,38 +253,61 @@ class TokenListener(threading.Thread):
                         break
                     rest += chunk
                 buf = head + b"\r\n\r\n" + rest
-            self.raw_request = buf
-            body = buf.partition(b"\r\n\r\n")[2]
             try:
-                self.token = json.loads(body or b"{}").get("DeviceToken")
-            except json.JSONDecodeError:
-                self.token = None
-            # be polite: acknowledge
-            try:
-                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             except OSError:
                 pass
-        except ssl.SSLError as e:
-            log(f"    callback TLS error: {e} (try re-running with --plain-callback)")
         finally:
+            conn.close()
+        self.raw_request = buf
+        body = buf.partition(b"\r\n\r\n")[2]
+        try:
+            tok = json.loads(body or b"{}").get("DeviceToken")
+        except (json.JSONDecodeError, AttributeError):
+            tok = None
+        if tok:
+            self.token = tok
+            self.events.append(f"DeviceToken parsed: {tok}")
+        else:
+            self.events.append(f"no DeviceToken in body ({len(body)} bytes)")
+
+    def run(self) -> None:
+        while self.token is None and time.time() < self.deadline:
+            self._sock.settimeout(max(0.5, self.deadline - time.time()))
             try:
-                conn.close()
-            finally:
-                self._sock.close()
+                conn, addr = self._sock.accept()
+            except socket.timeout:
+                break
+            except OSError:
+                break
+            try:
+                self._handle(conn, addr)
+            except Exception as e:  # noqa: BLE001
+                self.events.append(f"handler error: {type(e).__name__}: {e}")
+        if not self.events:
+            self.events.append("no inbound connection on :8889 (accept timed out)")
+        self._sock.close()
 
 
-def phase_b(ac_ip: str, ctx: ssl.SSLContext, server_ctx: ssl.SSLContext | None,
-            listen_ip: str, timeout: float) -> str | None:
+def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path,
+            mode: str, listen_ip: str, timeout: float) -> str | None:
     log("\n=== Phase B — token pairing (callback on :%d) ===" % CALLBACK_PORT)
-    log(f"    this machine's IP (AC should call back here): {listen_ip}")
-    listener = TokenListener(server_ctx, timeout)
+    log(f"    this machine will listen on {listen_ip}:{CALLBACK_PORT} for the device callback")
+    log("    (make sure your host firewall allows inbound TCP on :8889)")
+    deadline = time.time() + timeout + 30  # generous; user has to power-cycle
+    try:
+        listener = TokenListener(cert_path, mode, deadline)
+    except OSError as e:
+        log(f"    cannot bind :{CALLBACK_PORT} — {e} (port busy? run as needed / free it)")
+        return None
     listener.start()
     time.sleep(0.3)
 
     log("\n    >>> Turn the air conditioner OFF now, then press ENTER.")
     input()
     log("    sending POST /devicetoken/request ...")
-    headers = {"Content-Type": "application/json", "DeviceToken": "00000000-0000-0000-0000-000000000000"}
+    headers = {"Content-Type": "application/json",
+               "DeviceToken": "00000000-0000-0000-0000-000000000000"}
     conn = http.client.HTTPSConnection(ac_ip, PORT, context=ctx, timeout=15)
     try:
         conn.request("POST", "/devicetoken/request", body="", headers=headers)
@@ -270,15 +321,16 @@ def phase_b(ac_ip: str, ctx: ssl.SSLContext, server_ctx: ssl.SSLContext | None,
         conn.close()
 
     log(f"\n    >>> Now turn the air conditioner ON within ~30s. Waiting up to {int(timeout)}s ...")
-    listener.join(timeout + 5)
+    listener.join(timeout + 35)
+    save("callback_debug.txt", "\n".join(listener.events) + "\n")
     if listener.raw_request:
         save("devicetoken_callback.raw.txt", listener.raw_request)
     if listener.token:
         log(f"\n    ✓ GOT TOKEN: {listener.token}")
         save("device_token.txt", listener.token)
         return listener.token
-    log("\n    ✗ No token received. Check: firewall allows inbound :8889, "
-        "AC reachable, and try --plain-callback. The raw callback (if any) was saved.")
+    log("\n    ✗ No token. See capture_8888/callback_debug.txt for why.")
+    log("      Most common cause: host firewall blocking inbound :8889.")
     return None
 
 
@@ -289,31 +341,31 @@ def main() -> int:
     ap.add_argument("--cert", type=Path, default=None)
     ap.add_argument("--token", default=None)
     ap.add_argument("--listen-ip", default=None)
-    ap.add_argument("--plain-callback", action="store_true")
-    ap.add_argument("--timeout", type=float, default=90.0)
+    ap.add_argument("--callback", choices=("auto", "tls", "plain"), default="auto")
+    ap.add_argument("--timeout", type=float, default=120.0)
     args = ap.parse_args()
 
     cert = args.cert or default_cert()
     if not Path(cert).exists():
         log(f"ERROR: certificate not found at {cert}. Pass --cert PATH.")
         return 2
-    log(f"Using client certificate: {cert}")
+
     CAPTURE_DIR.mkdir(exist_ok=True)
+    sys.stdout = _Tee(CAPTURE_DIR / "console.log")  # tee everything for review
+    log(f"probe_8888 — target {args.ac_ip}, cert {cert}")
 
     client_ctx = build_client_ctx(Path(cert))
-
     phase_a(args.ac_ip, client_ctx)
 
     token = args.token
     if not token:
         listen_ip = args.listen_ip or detect_local_ip(args.ac_ip)
-        server_ctx = None if args.plain_callback else build_server_ctx(Path(cert))
-        token = phase_b(args.ac_ip, client_ctx, server_ctx, listen_ip, args.timeout)
+        token = phase_b(args.ac_ip, client_ctx, Path(cert), args.callback, listen_ip, args.timeout)
 
     log("\n=== Phase C — state read ===")
     if not token:
-        log("    no token — trying the state endpoints unauthenticated anyway")
-    for path in ("/devices", "/devices/0", "/device", "/status"):
+        log("    no token — endpoints will likely 401, but we capture them anyway")
+    for path in ("/devices", "/devices/0"):
         http_get(args.ac_ip, client_ctx, path, token)
 
     log(f"\nDone. Please zip the '{CAPTURE_DIR}/' folder and send it back.")
