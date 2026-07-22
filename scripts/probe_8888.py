@@ -314,7 +314,16 @@ def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path,
     log("\n    >>> Turn the air conditioner OFF now, then press ENTER.")
     input()
     log("    sending POST /devicetoken/request ...")
-    headers = {"Content-Type": "application/json", "DeviceToken": PROPOSED_TOKEN}
+    # Explicitly tell the AC where to deliver the token callback: our listener at
+    # <listen_ip>:8889 (as the brayStorm recipe does with `-H "Host: <ip>:8889"`).
+    # http.client honours a caller-supplied Host header (it skips adding its own),
+    # so this overrides the default Host: <ac_ip>:8888.
+    headers = {
+        "Content-Type": "application/json",
+        "DeviceToken": PROPOSED_TOKEN,
+        "Host": f"{listen_ip}:{CALLBACK_PORT}",
+    }
+    log(f"    request headers: {headers}")
     conn = http.client.HTTPSConnection(ac_ip, PORT, context=ctx, timeout=15)
     try:
         conn.request("POST", "/devicetoken/request", body="", headers=headers)
