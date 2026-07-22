@@ -42,11 +42,19 @@ import ssl
 import sys
 import threading
 import time
+import warnings
 from pathlib import Path
+
+warnings.filterwarnings("ignore", category=DeprecationWarning)  # TLSv1 is deprecated but required here
 
 PORT = 8888
 CALLBACK_PORT = 8889
 CAPTURE_DIR = Path("capture_8888")
+# The DeviceToken we advertise in /devicetoken/request. Some firmwares generate a
+# token and push it back to :8889 (callback model); others may bless the value we
+# send (client-proposed model). We record it and, if no callback arrives, try
+# reading state with it to tell the two apart.
+PROPOSED_TOKEN = "12345678-1234-1234-1234-123456789abc"
 
 
 # --------------------------------------------------------------------------- #
@@ -306,8 +314,7 @@ def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path,
     log("\n    >>> Turn the air conditioner OFF now, then press ENTER.")
     input()
     log("    sending POST /devicetoken/request ...")
-    headers = {"Content-Type": "application/json",
-               "DeviceToken": "00000000-0000-0000-0000-000000000000"}
+    headers = {"Content-Type": "application/json", "DeviceToken": PROPOSED_TOKEN}
     conn = http.client.HTTPSConnection(ac_ip, PORT, context=ctx, timeout=15)
     try:
         conn.request("POST", "/devicetoken/request", body="", headers=headers)
@@ -343,6 +350,10 @@ def main() -> int:
     ap.add_argument("--listen-ip", default=None)
     ap.add_argument("--callback", choices=("auto", "tls", "plain"), default="auto")
     ap.add_argument("--timeout", type=float, default=120.0)
+    ap.add_argument("--listen-only", type=float, default=None, metavar="SEC",
+                    help="reachability test: just listen on :8889 for SEC seconds and "
+                         "log any inbound connection (no request, no power-cycle). "
+                         "Hit it from another device: curl -k https://<this-ip>:8889/")
     args = ap.parse_args()
 
     cert = args.cert or default_cert()
@@ -354,6 +365,21 @@ def main() -> int:
     sys.stdout = _Tee(CAPTURE_DIR / "console.log")  # tee everything for review
     log(f"probe_8888 — target {args.ac_ip}, cert {cert}")
 
+    if args.listen_only is not None:
+        listen_ip = args.listen_ip or detect_local_ip(args.ac_ip)
+        log(f"\n=== Reachability test — listening on {listen_ip}:{CALLBACK_PORT} for "
+            f"{int(args.listen_only)}s ===")
+        log(f"    From another device on the same Wi-Fi, run:")
+        log(f"       curl -k https://{listen_ip}:{CALLBACK_PORT}/")
+        log("    If nothing shows below, inbound :8889 is blocked (host firewall).")
+        listener = TokenListener(Path(cert), args.callback, time.time() + args.listen_only)
+        listener.start()
+        listener.join(args.listen_only + 5)
+        save("reachability_debug.txt", "\n".join(listener.events) + "\n")
+        got = any("connection from" in e for e in listener.events)
+        log(f"\n    result: {'REACHABLE ✓ (inbound works)' if got else 'NO inbound — firewall blocks :8889'}")
+        return 0
+
     client_ctx = build_client_ctx(Path(cert))
     phase_a(args.ac_ip, client_ctx)
 
@@ -361,10 +387,13 @@ def main() -> int:
     if not token:
         listen_ip = args.listen_ip or detect_local_ip(args.ac_ip)
         token = phase_b(args.ac_ip, client_ctx, Path(cert), args.callback, listen_ip, args.timeout)
+        if not token:
+            log(f"\n    no callback token — will also try the token we proposed "
+                f"({PROPOSED_TOKEN}) to test the client-proposed model")
+            token = PROPOSED_TOKEN
 
     log("\n=== Phase C — state read ===")
-    if not token:
-        log("    no token — endpoints will likely 401, but we capture them anyway")
+    log(f"    using token: {token}")
     for path in ("/devices", "/devices/0"):
         http_get(args.ac_ip, client_ctx, path, token)
 
