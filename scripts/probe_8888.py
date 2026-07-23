@@ -55,6 +55,10 @@ CAPTURE_DIR = Path("capture_8888")
 # send (client-proposed model). We record it and, if no callback arrives, try
 # reading state with it to tell the two apart.
 PROPOSED_TOKEN = "12345678-1234-1234-1234-123456789abc"
+# Body of the CONFIRMED-WORKING request from the openHAB thread (miklosandras,
+# post #6): form-encoded `DeviceToken=xxxxxxxxxxx` sent with Content-Type text/xml
+# and the DEFAULT Host (the AC). This is what actually produced a token callback.
+REQUEST_BODY = "DeviceToken=xxxxxxxxxxx"
 
 
 # --------------------------------------------------------------------------- #
@@ -297,47 +301,67 @@ class TokenListener(threading.Thread):
         self._sock.close()
 
 
-def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path,
-            mode: str, listen_ip: str, timeout: float) -> str | None:
-    log("\n=== Phase B — token pairing (callback on :%d) ===" % CALLBACK_PORT)
-    log(f"    this machine will listen on {listen_ip}:{CALLBACK_PORT} for the device callback")
-    log("    (make sure your host firewall allows inbound TCP on :8889)")
-    deadline = time.time() + timeout + 30  # generous; user has to power-cycle
-    try:
-        listener = TokenListener(cert_path, mode, deadline)
-    except OSError as e:
-        log(f"    cannot bind :{CALLBACK_PORT} — {e} (port busy? run as needed / free it)")
-        return None
-    listener.start()
-    time.sleep(0.3)
-
-    log("\n    >>> Turn the air conditioner OFF now, then press ENTER.")
-    input()
-    log("    sending POST /devicetoken/request ...")
-    # Explicitly tell the AC where to deliver the token callback: our listener at
-    # <listen_ip>:8889 (as the brayStorm recipe does with `-H "Host: <ip>:8889"`).
-    # http.client honours a caller-supplied Host header (it skips adding its own),
-    # so this overrides the default Host: <ac_ip>:8888.
-    headers = {
-        "Content-Type": "application/json",
-        "DeviceToken": PROPOSED_TOKEN,
-        "Host": f"{listen_ip}:{CALLBACK_PORT}",
-    }
-    log(f"    request headers: {headers}")
+def _send_token_request(ac_ip: str, ctx: ssl.SSLContext, listen_ip: str, advertise_host: bool) -> None:
+    """POST /devicetoken/request replicating the confirmed-working recipe
+    (openHAB thread, miklosandras #6): Content-Type text/xml, body
+    'DeviceToken=xxxxxxxxxxx', and the DEFAULT Host (the AC) — no Host override,
+    no X-API-Version. Optionally advertise Host: <listen>:8889 (brayStorm variant)."""
+    headers = {"Content-Type": "text/xml"}
+    if advertise_host:
+        headers["Host"] = f"{listen_ip}:{CALLBACK_PORT}"
+    log(f"    POST /devicetoken/request  headers={headers}  body={REQUEST_BODY!r}")
     conn = http.client.HTTPSConnection(ac_ip, PORT, context=ctx, timeout=15)
     try:
-        conn.request("POST", "/devicetoken/request", body="", headers=headers)
+        conn.request("POST", "/devicetoken/request", body=REQUEST_BODY, headers=headers)
         resp = conn.getresponse()
         body = resp.read()
-        log(f"    → {resp.status} {resp.reason}: {body[:200]!r}")
+        log(f"    → {resp.status} {resp.reason}: {body[:120]!r}")
         save("devicetoken_request.resp.txt", f"{resp.status} {resp.reason}\n{body.decode('latin1')}")
     except Exception as e:  # noqa: BLE001
         log(f"    request ERROR: {type(e).__name__}: {e}")
     finally:
         conn.close()
 
-    log(f"\n    >>> Now turn the air conditioner ON within ~30s. Waiting up to {int(timeout)}s ...")
-    listener.join(timeout + 35)
+
+def _wait_for_token(listener: "TokenListener", seconds: float) -> None:
+    end = time.time() + seconds
+    while time.time() < end and listener.token is None:
+        time.sleep(1)
+
+
+def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path, mode: str,
+            listen_ip: str, attempts: int, window: float, advertise_host: bool) -> str | None:
+    log("\n=== Phase B — token pairing (callback on :%d) ===" % CALLBACK_PORT)
+    log(f"    listening on {listen_ip}:{CALLBACK_PORT} for the device callback")
+    log("    (host firewall must allow inbound TCP :8889)")
+    try:
+        listener = TokenListener(cert_path, mode, time.time() + attempts * (window + 8) + 30)
+    except OSError as e:
+        log(f"    cannot bind :{CALLBACK_PORT} — {e} (port busy? free it)")
+        return None
+    listener.start()
+    time.sleep(0.3)
+
+    # Documented working order (miklosandras): device OFF first, then request, then
+    # power ON. Nuno succeeded only "after a few attempts", hence the retry loop.
+    log("\n    >>> Make sure the air conditioner is OFF (standby). Press ENTER when ready.")
+    input()
+    off_grace = 6.0
+    for i in range(1, attempts + 1):
+        if listener.token:
+            break
+        log(f"\n    --- attempt {i}/{attempts} ---")
+        if i > 1:
+            log(f"    >>> Turn the AC OFF now (request goes out in {int(off_grace)}s) ...")
+            _wait_for_token(listener, off_grace)
+            if listener.token:
+                break
+        _send_token_request(ac_ip, ctx, listen_ip, advertise_host)
+        log(f"    >>> Now turn the AC ON. Waiting {int(window)}s for the callback ...")
+        _wait_for_token(listener, window)
+        if not listener.token:
+            log("    no callback yet — retrying (listener stays up)")
+
     save("callback_debug.txt", "\n".join(listener.events) + "\n")
     if listener.raw_request:
         save("devicetoken_callback.raw.txt", listener.raw_request)
@@ -345,8 +369,7 @@ def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path,
         log(f"\n    ✓ GOT TOKEN: {listener.token}")
         save("device_token.txt", listener.token)
         return listener.token
-    log("\n    ✗ No token. See capture_8888/callback_debug.txt for why.")
-    log("      Most common cause: host firewall blocking inbound :8889.")
+    log(f"\n    ✗ No token after {attempts} attempts. See capture_8888/callback_debug.txt.")
     return None
 
 
@@ -358,7 +381,15 @@ def main() -> int:
     ap.add_argument("--token", default=None)
     ap.add_argument("--listen-ip", default=None)
     ap.add_argument("--callback", choices=("auto", "tls", "plain"), default="auto")
-    ap.add_argument("--timeout", type=float, default=120.0)
+    ap.add_argument("--attempts", type=int, default=8,
+                    help="how many times to resend /devicetoken/request (default 8; "
+                         "the working reports needed a few tries)")
+    ap.add_argument("--attempt-window", type=float, default=40.0, metavar="SEC",
+                    help="seconds to wait for the callback after each power-on (default 40)")
+    ap.add_argument("--advertise-host", action="store_true",
+                    help="also send Host: <listen-ip>:8889 in the request (brayStorm NAT "
+                         "variant; OFF by default to match the confirmed-working recipe)")
+    ap.add_argument("--timeout", type=float, default=120.0, help=argparse.SUPPRESS)
     ap.add_argument("--listen-only", type=float, default=None, metavar="SEC",
                     help="reachability test: just listen on :8889 for SEC seconds and "
                          "log any inbound connection (no request, no power-cycle). "
@@ -395,7 +426,8 @@ def main() -> int:
     token = args.token
     if not token:
         listen_ip = args.listen_ip or detect_local_ip(args.ac_ip)
-        token = phase_b(args.ac_ip, client_ctx, Path(cert), args.callback, listen_ip, args.timeout)
+        token = phase_b(args.ac_ip, client_ctx, Path(cert), args.callback, listen_ip,
+                        args.attempts, args.attempt_window, args.advertise_host)
         if not token:
             log(f"\n    no callback token — will also try the token we proposed "
                 f"({PROPOSED_TOKEN}) to test the client-proposed model")
