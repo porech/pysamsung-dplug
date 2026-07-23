@@ -360,23 +360,28 @@ def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path, mode: str,
         if listener.token:
             break
         log(f"\n    --- attempt {i}/{attempts} ---")
+        more = i < attempts  # only back off/wait between attempts, not after the last
         status = _send_token_request(ac_ip, ctx, listen_ip, advertise_host)
         if status is not None and 200 <= status < 300:
             log(f"    ✓ pairing ARMED. >>> Turn the AC ON NOW (from off). Waiting {int(window)}s "
                 f"for the token …")
             _wait_for_token(listener, window)
-            if listener.token:
+            if listener.token or not more:
                 break
             log("    …no token this cycle. >>> Turn the AC OFF again and keep it OFF; "
                 f"re-arming in {int(cool)}s.")
             _wait_for_token(listener, cool)
         elif status == 403:
-            log("    ⏳ the AC is still finishing a PREVIOUS request. >>> Keep it OFF and wait "
-                f"{int(cool)}s for it to reset …")
-            _wait_for_token(listener, cool)
+            log("    ⏳ the AC is still finishing a PREVIOUS pairing request.")
+            if more:
+                log(f"       >>> Keep the AC OFF and wait {int(cool)}s for it to reset …")
+                _wait_for_token(listener, cool)
+            else:
+                log("       Wait ~1 min (AC OFF) for it to clear, then re-run this script.")
         else:
-            log(f"    unexpected status {status}; keep the AC OFF, waiting {int(cool)}s …")
-            _wait_for_token(listener, cool)
+            log(f"    unexpected status {status}.")
+            if more:
+                _wait_for_token(listener, cool)
 
     save("callback_debug.txt", "\n".join(listener.events) + "\n")
     if listener.raw_request:
@@ -385,7 +390,8 @@ def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path, mode: str,
         log(f"\n    ✓ GOT TOKEN: {listener.token}")
         save("device_token.txt", listener.token)
         return listener.token
-    log(f"\n    ✗ No token after {attempts} attempts. See capture_8888/callback_debug.txt.")
+    log(f"\n    ✗ No token (after {attempts} attempt{'s' if attempts != 1 else ''}). "
+        "See capture_8888/callback_debug.txt.")
     return None
 
 
@@ -397,11 +403,11 @@ def main() -> int:
     ap.add_argument("--token", default=None)
     ap.add_argument("--listen-ip", default=None)
     ap.add_argument("--callback", choices=("auto", "tls", "plain"), default="auto")
-    ap.add_argument("--attempts", type=int, default=8,
-                    help="how many times to resend /devicetoken/request (default 8; "
-                         "the working reports needed a few tries)")
-    ap.add_argument("--attempt-window", type=float, default=40.0, metavar="SEC",
-                    help="seconds to wait for the callback after each power-on (default 40)")
+    ap.add_argument("--attempts", type=int, default=1,
+                    help="how many pairing cycles to run (default 1 — one clean attempt; "
+                         "raise it only to auto-retry with back-off between cycles)")
+    ap.add_argument("--attempt-window", type=float, default=120.0, metavar="SEC",
+                    help="seconds to wait for the token after power-ON (default 120)")
     ap.add_argument("--advertise-host", action="store_true",
                     help="also send Host: <listen-ip>:8889 in the request (brayStorm NAT "
                          "variant; OFF by default to match the confirmed-working recipe)")
