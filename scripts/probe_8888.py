@@ -301,11 +301,13 @@ class TokenListener(threading.Thread):
         self._sock.close()
 
 
-def _send_token_request(ac_ip: str, ctx: ssl.SSLContext, listen_ip: str, advertise_host: bool) -> None:
+def _send_token_request(ac_ip: str, ctx: ssl.SSLContext, listen_ip: str, advertise_host: bool) -> int | None:
     """POST /devicetoken/request replicating the confirmed-working recipe
     (openHAB thread, miklosandras #6): Content-Type text/xml, body
     'DeviceToken=xxxxxxxxxxx', and the DEFAULT Host (the AC) — no Host override,
-    no X-API-Version. Optionally advertise Host: <listen>:8889 (brayStorm variant)."""
+    no X-API-Version. Optionally advertise Host: <listen>:8889 (brayStorm variant).
+    Returns the HTTP status (200 = pairing armed; 403 = a previous request is still
+    pending on the device), or None on a transport error."""
     headers = {"Content-Type": "text/xml"}
     if advertise_host:
         headers["Host"] = f"{listen_ip}:{CALLBACK_PORT}"
@@ -317,8 +319,10 @@ def _send_token_request(ac_ip: str, ctx: ssl.SSLContext, listen_ip: str, adverti
         body = resp.read()
         log(f"    → {resp.status} {resp.reason}: {body[:120]!r}")
         save("devicetoken_request.resp.txt", f"{resp.status} {resp.reason}\n{body.decode('latin1')}")
+        return resp.status
     except Exception as e:  # noqa: BLE001
         log(f"    request ERROR: {type(e).__name__}: {e}")
+        return None
     finally:
         conn.close()
 
@@ -342,25 +346,37 @@ def phase_b(ac_ip: str, ctx: ssl.SSLContext, cert_path: Path, mode: str,
     listener.start()
     time.sleep(0.3)
 
-    # Documented working order (miklosandras): device OFF first, then request, then
-    # power ON. Nuno succeeded only "after a few attempts", hence the retry loop.
-    log("\n    >>> Make sure the air conditioner is OFF (standby). Press ENTER when ready.")
+    # STATUS-AWARE flow. The device state machine (observed on AR09KSPDBWKN):
+    #   200 = pairing ARMED → it now waits for the physical power-ON to emit the token;
+    #   403 "…until completing the process of a previous request" = a pending pairing
+    #        is still open → must wait for it to expire (~1 min) before re-arming.
+    # So we only tell the user to power ON after a 200, and on 403 we keep the AC OFF
+    # and wait. (Blindly re-requesting is what caused the earlier 200/403/200/403.)
+    cool = 60.0  # seconds to let a pending request expire before re-arming
+    log("\n    >>> Make sure the air conditioner is FULLY OFF (display off, wait a few")
+    log("        seconds after switching it off). Press ENTER when it is off.")
     input()
-    off_grace = 6.0
     for i in range(1, attempts + 1):
         if listener.token:
             break
         log(f"\n    --- attempt {i}/{attempts} ---")
-        if i > 1:
-            log(f"    >>> Turn the AC OFF now (request goes out in {int(off_grace)}s) ...")
-            _wait_for_token(listener, off_grace)
+        status = _send_token_request(ac_ip, ctx, listen_ip, advertise_host)
+        if status is not None and 200 <= status < 300:
+            log(f"    ✓ pairing ARMED. >>> Turn the AC ON NOW (from off). Waiting {int(window)}s "
+                f"for the token …")
+            _wait_for_token(listener, window)
             if listener.token:
                 break
-        _send_token_request(ac_ip, ctx, listen_ip, advertise_host)
-        log(f"    >>> Now turn the AC ON. Waiting {int(window)}s for the callback ...")
-        _wait_for_token(listener, window)
-        if not listener.token:
-            log("    no callback yet — retrying (listener stays up)")
+            log("    …no token this cycle. >>> Turn the AC OFF again and keep it OFF; "
+                f"re-arming in {int(cool)}s.")
+            _wait_for_token(listener, cool)
+        elif status == 403:
+            log("    ⏳ the AC is still finishing a PREVIOUS request. >>> Keep it OFF and wait "
+                f"{int(cool)}s for it to reset …")
+            _wait_for_token(listener, cool)
+        else:
+            log(f"    unexpected status {status}; keep the AC OFF, waiting {int(cool)}s …")
+            _wait_for_token(listener, cool)
 
     save("callback_debug.txt", "\n".join(listener.events) + "\n")
     if listener.raw_request:
