@@ -45,6 +45,11 @@ _TOKEN_RE = re.compile(r'Token="([^"]*)"')
 _STARTFROM_RE = re.compile(r'StartFrom="([^"]*)"')
 
 
+def _is_supported_greeting(greeting: str) -> bool:
+    """Return whether a device greeting belongs to a supported protocol."""
+    return "DPLUG" in greeting or greeting == "DRC-1.00"
+
+
 def parse_start_from(line: str) -> "datetime.datetime | None":
     """Parse the device clock (UTC) from an AuthToken response StartFrom field."""
     m = _STARTFROM_RE.search(line)
@@ -93,7 +98,7 @@ async def async_probe(host: str, ssl_context: ssl.SSLContext, port: int = DEFAUL
         return False
     try:
         line = await asyncio.wait_for(reader.readuntil(_TERM), 5)
-        return "DPLUG" in line.decode("utf-8", "replace")
+        return _is_supported_greeting(line.decode("utf-8", "replace").strip())
     except Exception:  # noqa: BLE001
         return False
     finally:
@@ -137,7 +142,7 @@ class SamsungAcClient:
             timeout=10,
         )
         greeting = await self._readline(reader)
-        if "DPLUG" not in greeting:
+        if not _is_supported_greeting(greeting):
             writer.close()
             raise SamsungAcError(f"Unexpected greeting: {greeting!r}")
         return reader, writer

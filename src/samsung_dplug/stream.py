@@ -15,7 +15,7 @@ import re
 import ssl
 from collections.abc import Callable
 
-from .client import SamsungAcError, _DUID_RE, _TERM, parse_start_from
+from .client import SamsungAcError, _DUID_RE, _TERM, _is_supported_greeting, parse_start_from
 from .commands import (
     PowerUsageEntry,
     build_change_nickname,
@@ -292,7 +292,7 @@ class SamsungAcStream:
             timeout=10,
         )
         line = (await asyncio.wait_for(reader.readuntil(_TERM), 5)).decode("utf-8", "replace").strip()
-        if "DPLUG" not in line:
+        if not _is_supported_greeting(line):
             writer.close()
             raise SamsungAcError(f"unexpected greeting: {line!r}")
         self._reader, self._writer = reader, writer
