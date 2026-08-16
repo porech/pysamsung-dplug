@@ -79,6 +79,7 @@ class SamsungAcStream:
         self._resp_waiters: list[tuple[str, asyncio.Future[str]]] = []
         self.auth_failed = False
         self.start_from: datetime.datetime | None = None  # device clock (UTC) from auth
+        self.greeting: str | None = None
 
     # -- public API ----------------------------------------------------
     def set_on_update(self, callback: Callable[[dict[str, str]], None] | None) -> None:
@@ -295,6 +296,7 @@ class SamsungAcStream:
         if not _is_supported_greeting(line):
             writer.close()
             raise SamsungAcError(f"unexpected greeting: {line!r}")
+        self.greeting = line
         self._reader, self._writer = reader, writer
 
     async def _read_loop(self) -> None:

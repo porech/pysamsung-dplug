@@ -120,6 +120,7 @@ class SamsungAcClient:
         self._duid = duid
         self._lock = asyncio.Lock()
         self._start_from: datetime.datetime | None = None
+        self._greeting: str | None = None
 
     @property
     def duid(self) -> str | None:
@@ -129,6 +130,11 @@ class SamsungAcClient:
     def start_from(self) -> "datetime.datetime | None":
         """Device clock (UTC) as reported at the last authentication."""
         return self._start_from
+
+    @property
+    def greeting(self) -> str | None:
+        """Protocol greeting reported by the device on the last connection."""
+        return self._greeting
 
     async def _readline(self, reader: asyncio.StreamReader, timeout: float = 5.0) -> str:
         data = await asyncio.wait_for(reader.readuntil(_TERM), timeout)
@@ -145,6 +151,7 @@ class SamsungAcClient:
         if not _is_supported_greeting(greeting):
             writer.close()
             raise SamsungAcError(f"Unexpected greeting: {greeting!r}")
+        self._greeting = greeting
         return reader, writer
 
     async def _authenticate(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

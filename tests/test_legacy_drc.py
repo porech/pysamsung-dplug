@@ -47,6 +47,7 @@ def test_client_accepts_drc_greeting():
         assert returned_reader is reader
         assert returned_writer is writer
         assert writer.closed is False
+        assert client.greeting == "DRC-1.00"
 
     asyncio.run(run())
 
@@ -71,6 +72,7 @@ def test_client_still_accepts_dplug_greeting():
         assert returned_reader is reader
         assert returned_writer is writer
         assert writer.closed is False
+        assert client.greeting == "DPLUG-1.6"
 
     asyncio.run(run())
 
@@ -135,6 +137,6 @@ def test_stream_accepts_drc_greeting():
         assert stream._reader is reader
         assert stream._writer is writer
         assert writer.closed is False
+        assert stream.greeting == "DRC-1.00"
 
     asyncio.run(run())
-    
