@@ -367,6 +367,30 @@ class SamsungAcStream:
             except Exception:  # noqa: BLE001
                 self._log.exception("on_update callback failed")
 
+    async def _watchdog_once(self, response_timeout: float = 10.0) -> None:
+        """Refresh state and require a real response from the device.
+
+        A successful writer.drain() only confirms that data reached the local
+        socket buffer. A half-open TCP connection may therefore appear healthy
+        even though the device is no longer reachable.
+        """
+        last_rx = self._last_rx
+        await self.async_refresh()
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + response_timeout
+        while (
+            not self._closing
+            and self._last_rx <= last_rx
+            and loop.time() < deadline
+        ):
+            await asyncio.sleep(min(0.25, response_timeout))
+
+        if not self._closing and self._last_rx <= last_rx:
+            raise asyncio.TimeoutError(
+                "no response to watchdog DeviceState request"
+            )
+
     async def _watchdog(self) -> None:
         try:
             while not self._closing:
@@ -374,7 +398,7 @@ class SamsungAcStream:
                 if self._closing:
                     break
                 try:
-                    await self.async_refresh()
+                    await self._watchdog_once()
                 except Exception as err:  # noqa: BLE001
                     self._log.debug("watchdog refresh failed: %s", err)
                     await self._force_reconnect()

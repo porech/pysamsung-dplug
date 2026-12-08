@@ -106,3 +106,42 @@ def test_response_waiter_resolves_on_matching_line():
         assert fut.result() == line
 
     asyncio.run(run())
+
+
+def test_watchdog_once_accepts_real_response():
+    async def run():
+        s, _ = _stream()
+        s._last_rx = 1.0
+
+        async def fake_refresh():
+            async def receive_response():
+                await asyncio.sleep(0)
+                s._last_rx = 2.0
+
+            asyncio.create_task(receive_response())
+
+        s.async_refresh = fake_refresh
+
+        await s._watchdog_once(response_timeout=0.1)
+
+    asyncio.run(run())
+
+
+def test_watchdog_once_rejects_half_open_connection():
+    async def run():
+        s, _ = _stream()
+        s._last_rx = 1.0
+
+        async def fake_refresh():
+            # The write succeeds, but no response is received.
+            pass
+
+        s.async_refresh = fake_refresh
+
+        with pytest.raises(
+            asyncio.TimeoutError,
+            match="no response to watchdog DeviceState request",
+        ):
+            await s._watchdog_once(response_timeout=0.01)
+
+    asyncio.run(run())
