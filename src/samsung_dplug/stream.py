@@ -15,7 +15,7 @@ import re
 import ssl
 from collections.abc import Callable
 
-from .client import SamsungAcError, _DUID_RE, _TERM, parse_start_from
+from .client import SamsungAcError, _DUID_RE, _TERM, _is_supported_greeting, parse_start_from
 from .commands import (
     PowerUsageEntry,
     build_change_nickname,
@@ -79,6 +79,7 @@ class SamsungAcStream:
         self._resp_waiters: list[tuple[str, asyncio.Future[str]]] = []
         self.auth_failed = False
         self.start_from: datetime.datetime | None = None  # device clock (UTC) from auth
+        self.greeting: str | None = None
 
     # -- public API ----------------------------------------------------
     def set_on_update(self, callback: Callable[[dict[str, str]], None] | None) -> None:
@@ -292,9 +293,10 @@ class SamsungAcStream:
             timeout=10,
         )
         line = (await asyncio.wait_for(reader.readuntil(_TERM), 5)).decode("utf-8", "replace").strip()
-        if "DPLUG" not in line:
+        if not _is_supported_greeting(line):
             writer.close()
             raise SamsungAcError(f"unexpected greeting: {line!r}")
+        self.greeting = line
         self._reader, self._writer = reader, writer
 
     async def _read_loop(self) -> None:
