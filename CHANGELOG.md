@@ -3,6 +3,13 @@
 All notable changes to `pysamsung-dplug` are documented here.
 This project adheres to [Semantic Versioning](https://semver.org/).
 
+## 1.1.0 — 2026-12-08
+
+### Added
+- Recognize the legacy `DRC-1.00` greeting during probing, client connections,
+  and live streams. Expose the greeting so integrations can identify legacy units.
+  The existing TLS configuration continues to apply.
+
 ## 1.0.0 — 2026-06-15
 
 First stable release. 🎉
