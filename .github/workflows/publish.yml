@@ -97,3 +97,7 @@ jobs:
         with:
           body_path: RELEASE_BODY.md
           generate_release_notes: true
+          # PEP 440 pre-release tags (e.g. v1.2.0b1, v1.2.0rc1) → GitHub pre-release.
+          # PyPI already treats the version itself as a pre-release; this keeps the
+          # GitHub release labelled consistently.
+          prerelease: ${{ contains(github.ref_name, 'b') || contains(github.ref_name, 'rc') }}
