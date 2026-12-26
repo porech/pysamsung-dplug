@@ -45,9 +45,16 @@ _TOKEN_RE = re.compile(r'Token="([^"]*)"')
 _STARTFROM_RE = re.compile(r'StartFrom="([^"]*)"')
 
 
+_DRC_GREETING = "DRC-1.00"
+# Some DRC-1.00 units never send InvalidateAccount: they greet, then stay silent
+# until the first request. How long to wait before speaking first.
+_DRC_SILENCE_TIMEOUT = 2.0
+_TOKEN_RETRY_DELAY = 1.0
+
+
 def _is_supported_greeting(greeting: str) -> bool:
     """Return whether a device greeting belongs to a supported protocol."""
-    return "DPLUG" in greeting or greeting == "DRC-1.00"
+    return "DPLUG" in greeting or greeting == _DRC_GREETING
 
 
 def parse_start_from(line: str) -> "datetime.datetime | None":
@@ -154,10 +161,20 @@ class SamsungAcClient:
         self._greeting = greeting
         return reader, writer
 
+    async def _wait_invalidate(self, reader: asyncio.StreamReader) -> None:
+        """Consume the InvalidateAccount notice that precedes the first request."""
+        drc = self._greeting == _DRC_GREETING
+        timeout = _DRC_SILENCE_TIMEOUT if drc else 5.0
+        try:
+            line = await self._readline(reader, timeout)
+            if "InvalidateAccount" not in line:
+                await self._readline(reader, timeout)
+        except asyncio.TimeoutError:
+            if not drc:
+                raise
+
     async def _authenticate(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        line = await self._readline(reader)
-        if "InvalidateAccount" not in line:
-            line = await self._readline(reader)
+        await self._wait_invalidate(reader)
         writer.write(
             f'<Request Type="AuthToken"><User Token="{self._token}"/></Request>'.encode()
             + _TERM
@@ -255,9 +272,7 @@ class SamsungAcClient:
         async with self._lock:
             reader, writer = await self._connect()
             try:
-                line = await self._readline(reader)
-                if "InvalidateAccount" not in line:
-                    line = await self._readline(reader)
+                await self._wait_invalidate(reader)
                 inner = f"<ConnectionConfig SSID={quoteattr(ssid)} AuthMode={quoteattr(auth_mode)}"
                 if auth_mode == "WEP":
                     inner += f" Key1={quoteattr(key)}"
@@ -391,16 +406,21 @@ class SamsungAcClient:
         async with self._lock:
             reader, writer = await self._connect()
             try:
-                line = await self._readline(reader)
-                if "InvalidateAccount" not in line:
-                    line = await self._readline(reader)
-                writer.write(b'<Request Type="GetToken" />' + _TERM)
+                await self._wait_invalidate(reader)
+                request = b'<Request Type="GetToken" />' + _TERM
+                writer.write(request)
                 await writer.drain()
-                await self._read_until(reader, 'Type="GetToken"')  # Ready
-                token_line = await self._read_until(reader, "Token=", timeout=power_on_timeout)
-                m = _TOKEN_RE.search(token_line)
-                if not m:
-                    raise SamsungAcError(f"No token in: {token_line}")
-                return m.group(1)
+                loop = asyncio.get_running_loop()
+                end = loop.time() + power_on_timeout
+                while True:
+                    line = await self._readline(reader, timeout=max(0.0, end - loop.time()))
+                    if m := _TOKEN_RE.search(line):
+                        return m.group(1)
+                    if 'Status="Fail"' in line:
+                        # The unit's own window expired (20 s on some units):
+                        # ask again rather than listen to a unit that gave up.
+                        await asyncio.sleep(_TOKEN_RETRY_DELAY)
+                        writer.write(request)
+                        await writer.drain()
             finally:
                 writer.close()

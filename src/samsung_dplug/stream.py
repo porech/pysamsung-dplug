@@ -15,7 +15,15 @@ import re
 import ssl
 from collections.abc import Callable
 
-from .client import SamsungAcError, _DUID_RE, _TERM, _is_supported_greeting, parse_start_from
+from .client import (
+    _DRC_GREETING,
+    _DRC_SILENCE_TIMEOUT,
+    _DUID_RE,
+    _TERM,
+    SamsungAcError,
+    _is_supported_greeting,
+    parse_start_from,
+)
 from .commands import (
     PowerUsageEntry,
     build_change_nickname,
@@ -299,12 +307,28 @@ class SamsungAcStream:
         self.greeting = line
         self._reader, self._writer = reader, writer
 
+    async def _send_auth(self) -> None:
+        await self._send(f'<Request Type="AuthToken"><User Token="{self._token}"/></Request>')
+
+    async def _auth_if_silent(self) -> None:
+        """Authenticate unprompted on DRC-1.00 units that never send InvalidateAccount."""
+        if self.greeting != _DRC_GREETING:
+            return
+        assert self._reader is not None
+        try:
+            data = await asyncio.wait_for(self._reader.readuntil(_TERM), _DRC_SILENCE_TIMEOUT)
+        except asyncio.TimeoutError:
+            await self._send_auth()
+            return
+        await self._handle(data.decode("utf-8", "replace").strip())
+
     async def _read_loop(self) -> None:
         backoff = 2
         loop = asyncio.get_running_loop()
         while not self._closing:
             try:
                 await self._open()
+                await self._auth_if_silent()
                 while not self._closing:
                     assert self._reader is not None
                     data = await self._reader.readuntil(_TERM)
@@ -331,7 +355,7 @@ class SamsungAcStream:
             if not fut.done() and needle in line:
                 fut.set_result(line)
         if "InvalidateAccount" in line:
-            await self._send(f'<Request Type="AuthToken"><User Token="{self._token}"/></Request>')
+            await self._send_auth()
         elif 'Type="AuthToken"' in line and 'Status="Okay"' in line:
             self.start_from = parse_start_from(line)
             if self._duid:
